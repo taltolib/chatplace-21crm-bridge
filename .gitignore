@@ -1,0 +1,11 @@
+# Maxfiy sozlamalar — hech qachon gitga tushmasin
+.env
+
+# Virtual muhit va Python keshlari
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Ma'lumotlar bazasi va zaxira nusxalar (production ma'lumotlari)
+data/

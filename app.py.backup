@@ -1,0 +1,221 @@
+import os
+import re
+import logging
+from datetime import date, timedelta
+from typing import Any, Dict, Optional
+
+import requests
+from fastapi import FastAPI, HTTPException, Request
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+log = logging.getLogger("chatplace-21crm")
+
+app = FastAPI(title="ChatPlace -> 21CRM Bridge")
+
+CRM_BASE_URL = os.getenv("CRM_BASE_URL", "https://crm-api.asr21.uz").rstrip("/")
+CRM_USERNAME = os.getenv("CRM_USERNAME", "")
+CRM_PASSWORD = os.getenv("CRM_PASSWORD", "")
+CRM_IP_ADD = os.getenv("CRM_IP_ADD", "")
+WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET", "")
+
+session = requests.Session()
+session.headers.update({"Accept": "application/json"})
+
+
+def crm_token() -> str:
+    payload = {
+        "username": CRM_USERNAME,
+        "password": CRM_PASSWORD,
+        "ip_add": CRM_IP_ADD,
+    }
+    r = session.post(f"{CRM_BASE_URL}/accounts/token/", json=payload, timeout=30)
+    if r.status_code != 200:
+        raise HTTPException(status_code=502, detail=f"CRM token error: {r.status_code} {r.text[:500]}")
+    data = r.json()
+    access = data.get("access")
+    if not access:
+        raise HTTPException(status_code=502, detail="CRM token response has no access token")
+    return access
+
+
+def normalize_phone(phone: Any) -> str:
+    s = str(phone or "").strip()
+
+    # Faqat raqamlarni qoldiramiz
+    digits = re.sub(r"\\D", "", s)
+
+    # 9 xonali O'zbekiston raqami:
+    # 901234567 -> +998901234567
+    if len(digits) == 9:
+        return "+998" + digits
+
+    # 998 bilan boshlangan 12 xonali raqam:
+    # 998901234567 -> +998901234567
+    if len(digits) == 12 and digits.startswith("998"):
+        return "+" + digits
+
+    # +998901234567 kabi kelgan raqam
+    if s.startswith("+998") and len(digits) == 12:
+        return "+" + digits
+
+    # Boshqa formatlarni o'zgartirmaymiz
+    return s
+
+def create_client(token: str, data: Dict[str, Any]) -> Dict[str, Any]:
+    payload = {
+        "name": str(data.get("name") or "Noma'lum"),
+        "phone": normalize_phone(data.get("phone")),
+        "instagram": str(data.get("instagram") or ""),
+    }
+    r = session.post(
+        f"{CRM_BASE_URL}/app/clients/create-client/",
+        json=payload,
+        headers={"Authorization": f"Bearer {token}"},
+        timeout=30,
+    )
+    if r.status_code not in (200, 201):
+        raise HTTPException(status_code=502, detail=f"CRM client error: {r.status_code} {r.text[:500]}")
+    return r.json()
+
+
+def get_services(token: str) -> list:
+    r = session.get(
+        f"{CRM_BASE_URL}/app/services",
+        headers={"Authorization": f"Bearer {token}"},
+        timeout=30,
+    )
+    if r.status_code != 200:
+        raise HTTPException(status_code=502, detail=f"CRM services error: {r.status_code} {r.text[:500]}")
+    data = r.json()
+    return data if isinstance(data, list) else data.get("results", [])
+
+
+def find_service_id(services: list, service_name: str) -> Optional[int]:
+    target = (service_name or "").strip().lower()
+    if not target:
+        return None
+
+    for item in services:
+        name = str(item.get("name") or "").strip().lower()
+        if name == target:
+            return item.get("id")
+
+    for item in services:
+        name = str(item.get("name") or "").strip().lower()
+        if target in name or name in target:
+            return item.get("id")
+
+    return None
+
+
+def create_lead(token: str, data: Dict[str, Any], client_id: int, service_id: Optional[int]) -> Dict[str, Any]:
+    description = (
+        f"Xizmat: {data.get('service') or ''}\n"
+        f"Ism: {data.get('name') or ''}\n"
+        f"Telefon: {data.get('phone') or ''}\n"
+        f"Instagram: {data.get('instagram') or ''}\n\n"
+        f"Mijoz izohi:\n{data.get('description') or ''}"
+    )
+
+    payload = {
+        "client": client_id,
+        "service": service_id,
+        "title": str(data.get("service") or "ChatPlace orqali yangi murojaat"),
+        "description": description,
+        "due_date": str(data.get("due_date") or (date.today() + timedelta(days=2)).isoformat()),
+        "source": str(data.get("source") or "instagram"),
+        "type": str(data.get("type") or "online"),
+        "departments_json": data.get("departments_json") or [],
+    }
+
+    # CRM schema shows service as integer. If unknown, send null.
+    r = session.post(
+        f"{CRM_BASE_URL}/app/leads/create-lead/",
+        json=payload,
+        headers={"Authorization": f"Bearer {token}"},
+        timeout=30,
+    )
+    if r.status_code not in (200, 201):
+        raise HTTPException(status_code=502, detail=f"CRM lead error: {r.status_code} {r.text[:500]}")
+    return r.json()
+
+
+@app.get("/health")
+def health():
+    return {"ok": True, "service": "chatplace-21crm-bridge"}
+
+
+@app.post("/webhook/chatplace")
+async def chatplace_webhook(request: Request):
+    if WEBHOOK_SECRET:
+        supplied = request.headers.get("X-Webhook-Secret", "")
+        if supplied != WEBHOOK_SECRET:
+            raise HTTPException(status_code=401, detail="Invalid webhook secret")
+
+    content_type = request.headers.get("content-type", "")
+    
+    if content_type.startswith("multipart/form-data"):
+        form = await request.form()
+        body = dict(form)
+        log.info("CHATPLACE FORM BODY: %s", body)
+    else:
+        raw_body = await request.body()
+        log.info("CHATPLACE RAW BODY: %r", raw_body)
+        log.info("CHATPLACE CONTENT-TYPE: %s", content_type)
+
+        try:
+            import json
+            body = json.loads(raw_body.decode("utf-8"))
+        except Exception as e:
+            log.error("CHATPLACE JSON PARSE ERROR: %s", e)
+            raise HTTPException(
+                status_code=400,
+                detail="Request body must be valid JSON or multipart/form-data"
+            )
+
+    # Accept either direct fields or a nested "data"/"variables" object.
+    data = body
+    for key in ("data", "variables", "contact", "answers"):
+        if isinstance(body.get(key), dict):
+            data = {**body, **body[key]}
+            break
+
+    # Flexible variable names for ChatPlace.
+    normalized = {
+        "name": data.get("name") or data.get("client_name") or data.get("full_name"),
+        "phone": data.get("phone") or data.get("phone_number"),
+        "instagram": data.get("instagram") or data.get("instagram_username"),
+        "service": data.get("service") or data.get("service_name"),
+        "description": data.get("description") or data.get("message") or data.get("comment"),
+        "title": data.get("title"),
+        "due_date": data.get("due_date"),
+        "source": data.get("source") or "instagram",
+        "type": data.get("type") or "online",
+        "departments_json": data.get("departments_json") or [],
+    }
+
+    if not normalized["phone"]:
+        normalized["phone"] = data.get("phone") or data.get("phone_number") or data.get("mobile") or data.get("tel") or data.get("telephone") or ""
+        raise HTTPException(status_code=400, detail="phone is required")
+
+    log.info("Received ChatPlace lead: name=%s phone=%s service=%s",
+             normalized["name"], normalized["phone"], normalized["service"])
+
+    token = crm_token()
+    client = create_client(token, normalized)
+    client_id = client.get("id")
+    if not client_id:
+        raise HTTPException(status_code=502, detail="CRM client response has no id")
+
+    services = get_services(token)
+    service_id = find_service_id(services, normalized["service"] or "")
+    lead = create_lead(token, normalized, client_id, service_id)
+
+    return {
+        "ok": True,
+        "client_id": client_id,
+        "service_id": service_id,
+        "lead_id": lead.get("id"),
+        "crm_client": client,
+        "crm_lead": lead,
+    }
